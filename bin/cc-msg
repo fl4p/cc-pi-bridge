@@ -23,6 +23,19 @@ SOCK_DIR = os.environ.get("CC_PI_BRIDGE_DIR", "/tmp/cc-pi-bridge")
 SESSIONS = os.path.expanduser("~/.claude/sessions")
 
 
+def dir_problem():
+    """The bridge dir is the sender gate: refuse to use one we do not own (or a symlink)."""
+    try:
+        st = os.lstat(SOCK_DIR)
+    except FileNotFoundError:
+        return None
+    if not os.path.isdir(SOCK_DIR) or os.path.islink(SOCK_DIR):
+        return "is not a real directory"
+    if st.st_uid != os.getuid():
+        return f"is owned by uid {st.st_uid}, not {os.getuid()}"
+    return None
+
+
 def sessions():
     out = []
     for sock in sorted(glob.glob(os.path.join(SOCK_DIR, "*.sock"))):
@@ -70,6 +83,10 @@ def main():
     sp.add_argument("text", nargs="+")
     a = ap.parse_args()
 
+    problem = dir_problem()
+    if problem:
+        print(f"cc-msg: {SOCK_DIR} {problem}; refusing to use it", file=sys.stderr)
+        return 1
     live = [s for s in sessions() if s["alive"]]
     if a.cmd == "list":
         if not live:
@@ -78,8 +95,12 @@ def main():
             print(f"claude-{s['name'] or s['pid']}\tpid={s['pid']}\t{s['status']}\t{s['cwd']}")
         return 0
 
-    want = a.to[len("claude-"):] if a.to.startswith("claude-") else a.to
-    hits = [s for s in live if want in (s["pid"], s["name"])]
+    to = a.to.strip()
+    if not to or to == "claude-":
+        print("cc-msg: --to must name a session", file=sys.stderr)
+        return 2
+    wants = {to, to[len("claude-"):]} if to.startswith("claude-") else {to}
+    hits = [s for s in live if s["pid"] in wants or (s["name"] and s["name"] in wants)]
     if len(hits) != 1:
         names = ", ".join(f"claude-{s['name'] or s['pid']}" for s in live) or "none"
         print(f"cc-msg: {'no' if not hits else 'ambiguous'} target '{a.to}'; live: {names}", file=sys.stderr)

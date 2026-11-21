@@ -85,6 +85,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     return { content: [{ type: 'text', text: r.out || '(no pi sessions)' }], isError: !r.ok }
   }
   if (name === 'pi_send') {
+    if (typeof args.to !== 'string' || !args.to.trim() || typeof args.text !== 'string' || !args.text.trim()) {
+      return { content: [{ type: 'text', text: 'pi_send needs non-empty "to" and "text"' }], isError: true }
+    }
     const r = await intercom(['send', '--to', String(args.to), '--text', String(args.text), '--name', claudeName()])
     return { content: [{ type: 'text', text: r.ok ? `sent to ${args.to}` : `send failed: ${r.out}` }], isError: !r.ok }
   }
@@ -94,37 +97,76 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 await mcp.connect(new StdioServerTransport())
 
 // ---- inbound socket: pi -> this Claude session -------------------------------------
-fs.mkdirSync(SOCK_DIR, { recursive: true, mode: 0o700 })
-fs.chmodSync(SOCK_DIR, 0o700) // same-user only: this is the sender gate
-try { fs.unlinkSync(SOCK_PATH) } catch {}
+// The sender gate is the directory: it must be a real directory owned by us, mode 0700.
+// If it is not (e.g. another user created /tmp/cc-pi-bridge first), skip the socket and
+// keep serving the pi_send/pi_list tools.
+function ensurePrivateDir(dir) {
+  try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }) } catch (e) { return `mkdir failed: ${e.message}` }
+  const st = fs.lstatSync(dir)
+  if (st.isSymbolicLink() || !st.isDirectory()) return 'not a real directory'
+  if (st.uid !== process.getuid()) return `owned by uid ${st.uid}, not ${process.getuid()}`
+  if ((st.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700)
+  return null
+}
 
-const server = net.createServer((sock) => {
-  let buf = ''
-  sock.setEncoding('utf8')
-  sock.on('error', () => {})
-  sock.on('data', async (chunk) => {
-    buf += chunk
-    if (buf.length > MAX_LINE) { sock.end(JSON.stringify({ ok: false, error: 'line too long' }) + '\n'); return }
-    let nl
-    while ((nl = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, nl); buf = buf.slice(nl + 1)
-      let msg
-      try { msg = JSON.parse(line) } catch { sock.write(JSON.stringify({ ok: false, error: 'bad json' }) + '\n'); continue }
-      if (msg.type === 'ping') { sock.write(JSON.stringify({ ok: true, claude_pid: CLAUDE_PID, name: claudeName() }) + '\n'); continue }
-      if (typeof msg.text !== 'string' || !msg.text.trim()) { sock.write(JSON.stringify({ ok: false, error: 'text required' }) + '\n'); continue }
-      const from = typeof msg.from === 'string' && /^[\w.:@-]{1,80}$/.test(msg.from) ? msg.from : 'unknown-pi'
-      await mcp.notification({
-        method: 'notifications/claude/channel',
-        params: { content: msg.text, meta: { from, sent_at: new Date().toISOString() } },
-      })
-      // Written to Claude Code's stdin pipe; Claude Code does not ack channel events.
-      sock.write(JSON.stringify({ ok: true, delivered: 'written_to_session' }) + '\n')
-    }
+let ownInode = null // unlink the socket on exit only if it is still ours
+
+function sendLine(sock, obj) { if (!sock.destroyed) sock.write(JSON.stringify(obj) + '\n') }
+
+async function handleLine(sock, line) {
+  let msg
+  try { msg = JSON.parse(line) } catch { return sendLine(sock, { ok: false, error: 'bad json' }) }
+  if (msg.type === 'ping') return sendLine(sock, { ok: true, claude_pid: CLAUDE_PID, name: claudeName() })
+  if (typeof msg.text !== 'string' || !msg.text.trim()) return sendLine(sock, { ok: false, error: 'text required' })
+  const from = typeof msg.from === 'string' && /^[\w.:@-]{1,80}$/.test(msg.from) ? msg.from : 'unknown-pi'
+  try {
+    await mcp.notification({
+      method: 'notifications/claude/channel',
+      params: { content: msg.text, meta: { from, sent_at: new Date().toISOString() } },
+    })
+  } catch (e) {
+    return sendLine(sock, { ok: false, error: `notification failed: ${e.message}` })
+  }
+  // Written to Claude Code's stdin pipe; Claude Code does not ack channel events.
+  sendLine(sock, { ok: true, delivered: 'written_to_session' })
+}
+
+const dirProblem = ensurePrivateDir(SOCK_DIR)
+if (dirProblem) {
+  log(`not listening: ${SOCK_DIR} ${dirProblem}; pi -> Claude disabled, pi_send still works`)
+} else {
+  try { fs.unlinkSync(SOCK_PATH) } catch {} // stale socket, or an older instance of this session: newest wins
+  const server = net.createServer((sock) => {
+    let buf = ''
+    let chain = Promise.resolve() // handle lines one at a time, in order
+    sock.setEncoding('utf8')
+    sock.on('error', () => {})
+    sock.on('data', (chunk) => {
+      buf += chunk
+      if (Buffer.byteLength(buf) > MAX_LINE) {
+        buf = ''
+        sendLine(sock, { ok: false, error: 'line too long' })
+        sock.destroy()
+        return
+      }
+      let nl
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl); buf = buf.slice(nl + 1)
+        chain = chain.then(() => handleLine(sock, line)).catch((e) => log(`line failed: ${e.message}`))
+      }
+    })
   })
-})
-server.listen(SOCK_PATH, () => { fs.chmodSync(SOCK_PATH, 0o600); log(`listening on ${SOCK_PATH}`) })
+  server.on('error', (e) => log(`socket server error: ${e.message}; pi -> Claude disabled, pi_send still works`))
+  server.listen(SOCK_PATH, () => {
+    try { fs.chmodSync(SOCK_PATH, 0o600); ownInode = fs.statSync(SOCK_PATH).ino } catch {}
+    log(`listening on ${SOCK_PATH}`)
+  })
+}
 
-const cleanup = () => { try { fs.unlinkSync(SOCK_PATH) } catch {} ; process.exit(0) }
+const cleanup = () => {
+  try { if (ownInode !== null && fs.statSync(SOCK_PATH).ino === ownInode) fs.unlinkSync(SOCK_PATH) } catch {}
+  process.exit(0)
+}
 process.stdin.on('close', cleanup) // Claude Code exited
 process.on('SIGTERM', cleanup)
 process.on('SIGINT', cleanup)
