@@ -1,0 +1,17 @@
+{
+  "name": "cc-pi-bridge",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Claude Code channel that lets local pi agents message a Claude session, and gives Claude a pi_send tool (via pi-intercom).",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fl4p/cc-pi-bridge.git"
+  },
+  "bin": {
+    "cc-msg": "bin/cc-msg"
+  }
+}
