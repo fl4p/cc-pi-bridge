@@ -7,7 +7,8 @@
 --to is resolved in this order; the first step with a match is used, and it must match exactly one session:
   1. exact pid, session name (as in ~/.claude/sessions/<pid>.json, with or without a
      "claude-" prefix) or full session id
-  2. session-id prefix (at least 4 characters, case-sensitive)
+  2. session-id prefix (at least 8 characters, as `list` prints it; case-sensitive). Shorter
+     prefixes are refused so that a pid that has gone away cannot match another id.
 --to 'title:<text>' instead matches a case-insensitive substring (at least 3 characters) of the
 conversation title: the /rename title, or else Claude Code's generated title, read from the session
 transcript. Title matching is never a fallback, so a session that has exited is not replaced by
@@ -190,7 +191,7 @@ def main():
     def title_has(needle):
         return lambda s: bool(s["title"]) and needle.lower() in s["title"].lower()
 
-    if to.startswith("title:"):
+    if to[:6].lower() == "title:":
         # Title matching is opt-in, so a name or pid that has gone away never silently
         # lands on some other session whose title happens to contain the same text.
         needle = to[len("title:"):].strip()
@@ -202,7 +203,7 @@ def main():
         wants = {to, to[len("claude-"):]} if to.startswith("claude-") else {to}
         steps = [
             ("pid/name/session id", lambda s: s["pid"] in wants or (s["name"] and s["name"] in wants) or s["sid"] == to),
-            ("session-id prefix", lambda s: len(to) >= 4 and s["sid"].startswith(to)),
+            ("session-id prefix", lambda s: len(to) >= 8 and s["sid"].startswith(to)),
         ]
     hits = []
     for label, match in steps:
@@ -216,7 +217,7 @@ def main():
     if not hits:
         names = ", ".join(display(s) for s in live) or "none"
         print(f"cc-msg: no target '{a.to}'; live: {names}", file=sys.stderr)
-        if not to.startswith("title:") and len(to) >= 3:
+        if to[:6].lower() != "title:" and len(to) >= 3:
             by_title = [s for s in live if title_has(to)(s)]
             if by_title:
                 print(f"cc-msg: titles containing it (send with --to 'title:{to}'): "

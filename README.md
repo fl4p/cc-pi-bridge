@@ -61,8 +61,9 @@ cc-msg send --to <target> --from <pi-session-name> "text"
 ```
 
 `cc-msg list` shows each bridged session's name, pid, session-id prefix, status, cwd and
-conversation title. `--to` accepts an exact pid, name or session id, or else a session-id prefix (at least 4
-characters). `--to 'title:<text>'` matches a case-insensitive piece of the title instead (at least 3
+conversation title. `--to` accepts an exact pid, name or session id, or else a session-id prefix of at least 8
+characters (as `list` prints it; shorter prefixes are refused so a pid that has gone away cannot
+match another session's id). `--to 'title:<text>'` matches a case-insensitive piece of the title instead (at least 3
 characters); the title is the `/rename` title, or else the one Claude Code generates, read from the
 session transcript. Title matching is opt-in so that a session that has exited is never silently
 replaced by another one whose title contains the same word; when a plain target finds nothing,
