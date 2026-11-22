@@ -69,6 +69,9 @@ cc-msg send --to <claude-session-name|pid> --from <pi-session-name> "text"
   socket 0600. Both the server and `cc-msg` refuse a socket directory that is a symlink or
   is owned by another user (set `CC_PI_BRIDGE_DIR` to a private path if `/tmp/cc-pi-bridge`
   is taken). In that case the server still provides `pi_send` and `pi_list`.
+- `cc-msg` also reads the connected socket's peer credentials (`LOCAL_PEERCRED` on macOS,
+  `SO_PEERCRED` on Linux) and sends nothing unless your own user is serving that socket. This
+  holds even if the directory is swapped between the check and the connect.
 - A pushed message becomes input to a Claude session that may have shell access. Only
   run this on a machine where every process of your user is trusted.
 - Claude Code never acknowledges channel events. To confirm delivery, ask Claude to

@@ -17,6 +17,7 @@ import glob
 import json
 import os
 import socket
+import struct
 import sys
 
 SOCK_DIR = os.environ.get("CC_PI_BRIDGE_DIR", "/tmp/cc-pi-bridge")
@@ -33,7 +34,23 @@ def dir_problem():
         return "is not a real directory"
     if st.st_uid != os.getuid():
         return f"is owned by uid {st.st_uid}, not {os.getuid()}"
+    if st.st_mode & 0o077:
+        return f"has mode {oct(st.st_mode & 0o777)}, expected 0700"
     return None
+
+
+class PeerError(OSError):
+    pass
+
+
+def peer_uid(s):
+    """uid of the process at the other end of a connected unix socket."""
+    if sys.platform == "darwin":  # SOL_LOCAL=0, LOCAL_PEERCRED=1 -> struct xucred
+        raw = s.getsockopt(0, 1, 76)
+        return struct.unpack_from("<II", raw)[1]
+    if hasattr(socket, "SO_PEERCRED"):  # struct ucred {pid, uid, gid}
+        return struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+    raise PeerError("cannot read the peer's credentials on this platform")
 
 
 def sessions():
@@ -62,6 +79,12 @@ def request(sock_path, payload, timeout=10):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     s.connect(sock_path)
+    # The directory checks can race with a directory swap; the peer's uid cannot. Only a
+    # server owned by this user gets the message.
+    uid = peer_uid(s)
+    if uid != os.getuid():
+        s.close()
+        raise PeerError(f"socket is served by uid {uid}, not {os.getuid()}; refusing")
     s.sendall((json.dumps(payload) + "\n").encode())
     buf = b""
     while b"\n" not in buf:
@@ -89,9 +112,16 @@ def main():
         return 1
     live = [s for s in sessions() if s["alive"]]
     if a.cmd == "list":
-        if not live:
+        answering = []
+        for s in live:  # the Claude pid being alive does not mean its bridge is: ping it
+            try:
+                if request(s["sock"], {"type": "ping"}, timeout=2).get("ok"):
+                    answering.append(s)
+            except (OSError, ValueError):
+                pass
+        if not answering:
             print("(no Claude session with the cc-pi-bridge channel loaded)")
-        for s in live:
+        for s in answering:
             print(f"claude-{s['name'] or s['pid']}\tpid={s['pid']}\t{s['status']}\t{s['cwd']}")
         return 0
 
@@ -107,7 +137,10 @@ def main():
         return 2
     try:
         r = request(hits[0]["sock"], {"from": a.sender, "text": " ".join(a.text)})
-    except OSError as e:
+    except PeerError as e:
+        print(f"cc-msg: {hits[0]['sock']}: {e}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as e:
         print(f"cc-msg: cannot reach {hits[0]['sock']}: {e}", file=sys.stderr)
         return 1
     if not r.get("ok"):

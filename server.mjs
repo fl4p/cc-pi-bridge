@@ -135,31 +135,44 @@ const dirProblem = ensurePrivateDir(SOCK_DIR)
 if (dirProblem) {
   log(`not listening: ${SOCK_DIR} ${dirProblem}; pi -> Claude disabled, pi_send still works`)
 } else {
-  try { fs.unlinkSync(SOCK_PATH) } catch {} // stale socket, or an older instance of this session: newest wins
+  // Bind under a private temporary name, record that socket's inode, then rename it over the
+  // session path in one atomic step. Newest instance wins, and each instance knows exactly
+  // which socket is its own even when two start at once.
+  const tmpPath = path.join(SOCK_DIR, `${CLAUDE_PID}.${process.pid}.tmp`)
+  try { fs.unlinkSync(tmpPath) } catch {}
   const server = net.createServer((sock) => {
     let buf = ''
     let chain = Promise.resolve() // handle lines one at a time, in order
     sock.setEncoding('utf8')
     sock.on('error', () => {})
+    const tooLong = () => {
+      buf = ''
+      sendLine(sock, { ok: false, error: 'line too long' })
+      sock.destroy()
+    }
     sock.on('data', (chunk) => {
       buf += chunk
-      if (Buffer.byteLength(buf) > MAX_LINE) {
-        buf = ''
-        sendLine(sock, { ok: false, error: 'line too long' })
-        sock.destroy()
-        return
-      }
       let nl
-      while ((nl = buf.indexOf('\n')) !== -1) {
+      while ((nl = buf.indexOf('\n')) !== -1) { // the limit applies per line, not per read
         const line = buf.slice(0, nl); buf = buf.slice(nl + 1)
+        if (Buffer.byteLength(line) > MAX_LINE) return tooLong()
         chain = chain.then(() => handleLine(sock, line)).catch((e) => log(`line failed: ${e.message}`))
       }
+      if (Buffer.byteLength(buf) > MAX_LINE) tooLong() // unfinished line already over the limit
     })
   })
   server.on('error', (e) => log(`socket server error: ${e.message}; pi -> Claude disabled, pi_send still works`))
-  server.listen(SOCK_PATH, () => {
-    try { fs.chmodSync(SOCK_PATH, 0o600); ownInode = fs.statSync(SOCK_PATH).ino } catch {}
-    log(`listening on ${SOCK_PATH}`)
+  server.listen(tmpPath, () => {
+    try {
+      fs.chmodSync(tmpPath, 0o600)
+      ownInode = fs.statSync(tmpPath).ino
+      fs.renameSync(tmpPath, SOCK_PATH)
+      log(`listening on ${SOCK_PATH}`)
+    } catch (e) {
+      log(`could not publish ${SOCK_PATH}: ${e.message}; pi -> Claude disabled, pi_send still works`)
+      try { fs.unlinkSync(tmpPath) } catch {}
+      ownInode = null
+    }
   })
 }
 
