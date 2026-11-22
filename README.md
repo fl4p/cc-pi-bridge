@@ -57,8 +57,14 @@ claude --dangerously-load-development-channels server:pi
 
 # from a pi agent (bash tool) or any shell:
 cc-msg list
-cc-msg send --to <claude-session-name|pid> --from <pi-session-name> "text"
+cc-msg send --to <target> --from <pi-session-name> "text"
 ```
+
+`cc-msg list` shows each bridged session's name, pid, session-id prefix, status, cwd and
+conversation title. `--to` accepts an exact pid, name or session id, then a session-id prefix
+(at least 4 characters), then a case-insensitive piece of the title (at least 3 characters). Each step must match
+exactly one session; several matches is an error that lists them. The title is the `/rename`
+title, or else the one Claude Code generates, read from the session transcript.
 
 `--from` should be the sender's pi-intercom session name, so Claude can answer with
 `pi_send(to=<from>)`.

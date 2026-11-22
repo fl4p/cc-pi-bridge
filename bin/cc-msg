@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """cc-msg: message a Claude Code session that loaded the cc-pi-bridge channel.
 
-  cc-msg list                                  sessions with a live bridge socket
-  cc-msg send --to <name|pid> --from <me> TEXT  push TEXT into that Claude session
+  cc-msg list                                     sessions with a live bridge socket
+  cc-msg send --to <target> --from <me> TEXT       push TEXT into that Claude session
 
---to matches the Claude session name (as in ~/.claude/sessions/<pid>.json, with or
-without a "claude-" prefix), or its pid. --from should be the sender's pi-intercom
+--to is resolved in this order, and each step must match exactly one session:
+  1. exact pid, session name (as in ~/.claude/sessions/<pid>.json, with or without a
+     "claude-" prefix) or full session id
+  2. session-id prefix (at least 4 characters)
+  3. case-insensitive substring (at least 3 characters) of the conversation title (the /rename title, or else
+     Claude Code's generated title, read from the session transcript)
+Several matches at one step is an error that lists the candidates. --from should be the sender's pi-intercom
 session name: Claude replies with pi_send(to=<from>), which goes via pi-intercom.
 Exit codes: 0 handed to the session's bridge, 1 error, 2 no/ambiguous target.
 Exit 0 does NOT prove Claude saw it: Claude Code never acknowledges channel events and
@@ -22,6 +27,43 @@ import sys
 
 SOCK_DIR = os.environ.get("CC_PI_BRIDGE_DIR", "/tmp/cc-pi-bridge")
 SESSIONS = os.path.expanduser("~/.claude/sessions")
+PROJECTS = os.path.expanduser("~/.claude/projects")
+TAIL_BYTES = 2 * 1024 * 1024
+
+
+def _title_from(data):
+    custom = ai = None
+    for line in data.splitlines():
+        if b'"custom-title"' in line or b'"ai-title"' in line:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("type") == "custom-title" and d.get("customTitle"):
+                custom = d["customTitle"]
+            elif d.get("type") == "ai-title" and d.get("aiTitle"):
+                ai = d["aiTitle"]
+    return custom or ai
+
+
+def session_title(session_id):
+    """The /rename title, else Claude Code's generated title; None if there is neither."""
+    if not session_id:
+        return None
+    paths = glob.glob(os.path.join(PROJECTS, "*", f"{session_id}.jsonl"))
+    if not paths:
+        return None
+    try:
+        with open(paths[0], "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - TAIL_BYTES))
+            title = _title_from(f.read())  # titles are re-written often; the tail usually has one
+            if title is None and size > TAIL_BYTES:
+                f.seek(0)
+                title = _title_from(f.read())
+        return " ".join(title.split()) if title else None
+    except OSError:
+        return None
 
 
 def dir_problem():
@@ -53,6 +95,15 @@ def peer_uid(s):
     raise PeerError("cannot read the peer's credentials on this platform")
 
 
+def short(text, n):
+    text = text or ""
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def display(s):
+    return f"claude-{short(s['name'], 40) or s['pid']}"
+
+
 def sessions():
     out = []
     for sock in sorted(glob.glob(os.path.join(SOCK_DIR, "*.sock"))):
@@ -70,8 +121,10 @@ def sessions():
             alive = False
         except PermissionError:
             pass
+        sid = meta.get("sessionId") or ""
         out.append({"pid": pid, "sock": sock, "name": meta.get("name") or "", "cwd": meta.get("cwd") or "",
-                    "status": meta.get("status") or "?", "alive": alive})
+                    "status": meta.get("status") or "?", "alive": alive, "sid": sid,
+                    "title": session_title(sid) if alive else None})
     return out
 
 
@@ -122,7 +175,8 @@ def main():
         if not answering:
             print("(no Claude session with the cc-pi-bridge channel loaded)")
         for s in answering:
-            print(f"claude-{s['name'] or s['pid']}\tpid={s['pid']}\t{s['status']}\t{s['cwd']}")
+            print(f"{display(s)}\tpid={s['pid']}\tsid={s['sid'][:8] or '?'}\t{s['status']}"
+                  f"\t{s['cwd']}\t{short(s['title'], 70)}")
         return 0
 
     to = a.to.strip()
@@ -130,10 +184,24 @@ def main():
         print("cc-msg: --to must name a session", file=sys.stderr)
         return 2
     wants = {to, to[len("claude-"):]} if to.startswith("claude-") else {to}
-    hits = [s for s in live if s["pid"] in wants or (s["name"] and s["name"] in wants)]
-    if len(hits) != 1:
-        names = ", ".join(f"claude-{s['name'] or s['pid']}" for s in live) or "none"
-        print(f"cc-msg: {'no' if not hits else 'ambiguous'} target '{a.to}'; live: {names}", file=sys.stderr)
+    low = to.lower()
+    steps = [
+        ("pid/name/session id", lambda s: s["pid"] in wants or (s["name"] and s["name"] in wants) or s["sid"] == to),
+        ("session-id prefix", lambda s: len(to) >= 4 and s["sid"].startswith(to)),
+        ("title", lambda s: len(to) >= 3 and bool(s["title"]) and low in s["title"].lower()),
+    ]
+    hits = []
+    for label, match in steps:
+        hits = [s for s in live if match(s)]
+        if len(hits) > 1:
+            cands = "; ".join(f"{display(s)} sid={s['sid'][:8]} \"{short(s['title'], 50)}\"" for s in hits)
+            print(f"cc-msg: '{a.to}' matches {len(hits)} sessions by {label}: {cands}", file=sys.stderr)
+            return 2
+        if hits:
+            break
+    if not hits:
+        names = ", ".join(display(s) for s in live) or "none"
+        print(f"cc-msg: no target '{a.to}'; live: {names}", file=sys.stderr)
         return 2
     try:
         r = request(hits[0]["sock"], {"from": a.sender, "text": " ".join(a.text)})
@@ -146,7 +214,7 @@ def main():
     if not r.get("ok"):
         print(f"cc-msg: rejected: {r.get('error')}", file=sys.stderr)
         return 1
-    print(f"handed to claude-{hits[0]['name'] or hits[0]['pid']}'s bridge (unconfirmed: Claude Code does not ack channel events)")
+    print(f"handed to {display(hits[0])}'s bridge (unconfirmed: Claude Code does not ack channel events)")
     return 0
 
 
