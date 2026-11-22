@@ -4,13 +4,15 @@
   cc-msg list                                     sessions with a live bridge socket
   cc-msg send --to <target> --from <me> TEXT       push TEXT into that Claude session
 
---to is resolved in this order, and each step must match exactly one session:
+--to is resolved in this order; the first step with a match is used, and it must match exactly one session:
   1. exact pid, session name (as in ~/.claude/sessions/<pid>.json, with or without a
      "claude-" prefix) or full session id
-  2. session-id prefix (at least 4 characters)
-  3. case-insensitive substring (at least 3 characters) of the conversation title (the /rename title, or else
-     Claude Code's generated title, read from the session transcript)
-Several matches at one step is an error that lists the candidates. --from should be the sender's pi-intercom
+  2. session-id prefix (at least 4 characters, case-sensitive)
+--to 'title:<text>' instead matches a case-insensitive substring (at least 3 characters) of the
+conversation title: the /rename title, or else Claude Code's generated title, read from the session
+transcript. Title matching is never a fallback, so a session that has exited is not replaced by
+another whose title contains the same text; a failed lookup only suggests title matches.
+Several matches is an error that lists the candidates. --from should be the sender's pi-intercom
 session name: Claude replies with pi_send(to=<from>), which goes via pi-intercom.
 Exit codes: 0 handed to the session's bridge, 1 error, 2 no/ambiguous target.
 Exit 0 does NOT prove Claude saw it: Claude Code never acknowledges channel events and
@@ -39,9 +41,11 @@ def _title_from(data):
                 d = json.loads(line)
             except ValueError:
                 continue
-            if d.get("type") == "custom-title" and d.get("customTitle"):
+            if not isinstance(d, dict):
+                continue
+            if d.get("type") == "custom-title" and isinstance(d.get("customTitle"), str) and d["customTitle"]:
                 custom = d["customTitle"]
-            elif d.get("type") == "ai-title" and d.get("aiTitle"):
+            elif d.get("type") == "ai-title" and isinstance(d.get("aiTitle"), str) and d["aiTitle"]:
                 ai = d["aiTitle"]
     return custom or ai
 
@@ -50,7 +54,7 @@ def session_title(session_id):
     """The /rename title, else Claude Code's generated title; None if there is neither."""
     if not session_id:
         return None
-    paths = glob.glob(os.path.join(PROJECTS, "*", f"{session_id}.jsonl"))
+    paths = glob.glob(os.path.join(PROJECTS, "*", f"{glob.escape(session_id)}.jsonl"))
     if not paths:
         return None
     try:
@@ -183,13 +187,23 @@ def main():
     if not to or to == "claude-":
         print("cc-msg: --to must name a session", file=sys.stderr)
         return 2
-    wants = {to, to[len("claude-"):]} if to.startswith("claude-") else {to}
-    low = to.lower()
-    steps = [
-        ("pid/name/session id", lambda s: s["pid"] in wants or (s["name"] and s["name"] in wants) or s["sid"] == to),
-        ("session-id prefix", lambda s: len(to) >= 4 and s["sid"].startswith(to)),
-        ("title", lambda s: len(to) >= 3 and bool(s["title"]) and low in s["title"].lower()),
-    ]
+    def title_has(needle):
+        return lambda s: bool(s["title"]) and needle.lower() in s["title"].lower()
+
+    if to.startswith("title:"):
+        # Title matching is opt-in, so a name or pid that has gone away never silently
+        # lands on some other session whose title happens to contain the same text.
+        needle = to[len("title:"):].strip()
+        if len(needle) < 3:
+            print("cc-msg: title: needs at least 3 characters", file=sys.stderr)
+            return 2
+        steps = [("title", title_has(needle))]
+    else:
+        wants = {to, to[len("claude-"):]} if to.startswith("claude-") else {to}
+        steps = [
+            ("pid/name/session id", lambda s: s["pid"] in wants or (s["name"] and s["name"] in wants) or s["sid"] == to),
+            ("session-id prefix", lambda s: len(to) >= 4 and s["sid"].startswith(to)),
+        ]
     hits = []
     for label, match in steps:
         hits = [s for s in live if match(s)]
@@ -202,6 +216,11 @@ def main():
     if not hits:
         names = ", ".join(display(s) for s in live) or "none"
         print(f"cc-msg: no target '{a.to}'; live: {names}", file=sys.stderr)
+        if not to.startswith("title:") and len(to) >= 3:
+            by_title = [s for s in live if title_has(to)(s)]
+            if by_title:
+                print(f"cc-msg: titles containing it (send with --to 'title:{to}'): "
+                      + "; ".join(f"{display(s)} \"{short(s['title'], 50)}\"" for s in by_title), file=sys.stderr)
         return 2
     try:
         r = request(hits[0]["sock"], {"from": a.sender, "text": " ".join(a.text)})
