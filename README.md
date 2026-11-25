@@ -54,8 +54,9 @@ arrays; `H` stands for the absolute path of `hooks/cc-inbox`):
 ```
 
 `deliver` passes queued messages to Claude on prompts, tool calls and turn ends. `watch` runs in
-the background between turns (one per session; it exits when the session's Claude process does)
-and wakes an idle session when a message arrives. With an empty inbox each `deliver` call only
+the background between turns and wakes an idle session when a message arrives. A per-session lock
+keeps it to one watcher per session; it exits within about 30 s of the session's Claude process
+ending, or of being orphaned if that process cannot be found. With an empty inbox each `deliver` call only
 starts Python and looks at one directory.
 
 The server finds the pi-intercom CLI at
@@ -78,8 +79,8 @@ cc-msg send --to <target> --from <pi-session-name> "text"            # queue it
 cc-msg send --to <target> --from <pi-session-name> --wait 30 "text"  # and wait until it is taken
 ```
 
-`--wait` exits 0 once the target's hook has taken the message, and 3 if it is still queued when
-the time runs out (it stays queued). Through the channel instead (`--via channel`), the session
+`--wait` exits 0 once the target's hook has taken the message file out of the inbox, and 3 if it
+is still queued when the time runs out (it stays queued). Through the channel instead (`--via channel`), the session
 must have been started with `claude --dangerously-load-development-channels server:pi`
 (interactive only), and nothing confirms delivery.
 

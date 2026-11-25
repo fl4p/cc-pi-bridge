@@ -179,12 +179,12 @@ def enqueue(sid, sender, text):
             raise OSError(f"{d} {problem}; refusing to use it")
     name = f"{time.time_ns()}-{secrets.token_hex(4)}.json"
     final = os.path.join(INBOX, sid, name)
-    tmp = os.path.join(INBOX, sid, f".tmp-{name}")
+    tmp = os.path.join(INBOX, sid, f".tmp-{name[:-5]}.part")  # neither dot-free nor *.json: no hook takes it
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump({"from": sender, "text": text,
                    "sent_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f)
-    os.rename(tmp, final)  # the hook only picks up *.json, so it never sees a half-written file
+    os.rename(tmp, final)  # only now does a hook see it
     return final
 
 
@@ -237,6 +237,8 @@ def main():
                   f"\t{s['cwd']}\t{short(s['title'], 70)}")
         return 0
 
+    if a.via == "channel":  # only sessions with a bridge socket can take a channel message
+        live = [s for s in live if s["sock"]]
     to = a.to.strip()
     if not to or to == "claude-":
         print("cc-msg: --to must name a session", file=sys.stderr)
