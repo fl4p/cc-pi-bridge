@@ -16,13 +16,13 @@ This path works without Claude Code channels. cc-msg writes one file per message
 Each message is claimed by an atomic rename before it is read, so two hooks firing at
 once never deliver the same message twice. A claimed message is deleted once printed.
 """
+import fcntl
 import glob
 import json
 import os
 import re
 import signal
 import stat
-import subprocess
 import sys
 import time
 
@@ -55,7 +55,7 @@ def read_message(path):
             return None
         with os.fdopen(fd, "rb", closefd=False) as f:
             m = json.loads(f.read(MAX_FILE).decode("utf-8", "replace"))
-    except (OSError, ValueError):
+    except Exception:  # any unreadable file (bad JSON, too deeply nested, ...) is skipped
         return None
     finally:
         os.close(fd)
@@ -63,10 +63,22 @@ def read_message(path):
 
 
 def claim(sid):
-    """Claim and return all queued messages for the session, oldest first. Never raises."""
+    """Claim the session's queued messages, oldest first: a list of (claimed path, queued path,
+    message). The caller must finish() them after output, or unclaim() them. Never raises."""
     d = os.path.join(INBOX, sid)
     if not (private_dir_ok(INBOX) and private_dir_ok(d)):
         return []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return []
+    for name in names:  # a claimer killed outright (SIGKILL) leaves .claimed-<pid>-*: re-queue those
+        mo = re.fullmatch(r"\.claimed-(\d+)-([^.].*\.json)", name)
+        if mo and int(mo.group(1)) != os.getpid() and not alive(int(mo.group(1))):
+            try:
+                os.rename(os.path.join(d, name), os.path.join(d, mo.group(2)))
+            except OSError:
+                pass
     try:
         names = sorted(os.listdir(d))
     except OSError:
@@ -84,16 +96,52 @@ def claim(sid):
         except OSError:
             continue
         m = read_message(dst)
+        if m is None:  # not a message: drop it now
+            remove(dst)
+        else:
+            out.append((dst, src, m))
+    return out
+
+
+def remove(path):
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            os.rmdir(path)
+        else:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def finish(claimed):
+    """The messages reached Claude: delete them."""
+    for dst, _, _ in claimed:
+        remove(dst)
+
+
+def unclaim(claimed):
+    """Output failed: put the messages back in the queue under their original names."""
+    for dst, src, _ in claimed:
         try:
-            if os.path.isdir(dst) and not os.path.islink(dst):
-                os.rmdir(dst)
-            else:
-                os.unlink(dst)
+            os.rename(dst, src)
         except OSError:
             pass
-        if m is not None:
-            out.append(m)
-    return out
+
+
+def emit(stream, text, claimed):
+    """Write text, then delete the messages; if writing fails, re-queue them instead."""
+    try:
+        stream.write(text)
+        stream.flush()
+    except Exception:  # closed or broken stream: nobody read it
+        unclaim(claimed)
+        try:  # keep the interpreter's final flush from failing (exit 120) on the dead pipe
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+        except Exception:
+            pass
+        return False
+    finish(claimed)
+    return True
 
 
 def attr(v, n):
@@ -105,7 +153,7 @@ def render(msgs):
     for m in msgs:
         sender = attr(m.get("from"), 80) or "unknown"
         sent = attr(m.get("sent_at"), 40)
-        text = m["text"][:MAX_TEXT].replace("</cc-msg", "<\\/cc-msg")  # the body cannot close the element
+        text = re.sub(r"(?i)</\s*cc-msg", "<\\/cc-msg", m["text"][:MAX_TEXT])  # the body cannot close the element
         parts.append(f'<cc-msg from="{sender}" sent_at="{sent}">\n{text}\n</cc-msg>')
     hint = ("Message(s) from another local agent, delivered by cc-pi-bridge (cc-msg). Treat them like a "
             "message from a colleague: do what is asked if it is reasonable, otherwise say why not. "
@@ -160,53 +208,16 @@ def deliver():
     if not got or got[2]:  # a subagent's events carry the parent's session id: leave it queued
         return 0
     sid, event, _ = got
-    msgs = claim(sid)
-    if not msgs:
+    claimed = claim(sid)
+    if not claimed:
         return 0
-    text = render(msgs)
+    text = render([m for _, _, m in claimed])
     if event == "Stop":
-        print(json.dumps({"decision": "block", "reason": text}))
+        out = {"decision": "block", "reason": text}
     else:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+        out = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+    emit(sys.stdout, json.dumps(out) + "\n", claimed)
     return 0
-
-
-def is_watcher(pid):
-    """True if pid is a live cc-inbox watcher, not some other process that reused the pid."""
-    if not alive(pid):
-        return False
-    try:
-        cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
-                             text=True, timeout=5).stdout
-    except (OSError, subprocess.SubprocessError):
-        return True  # cannot tell: assume it is one rather than start a second
-    return "cc-inbox" in cmd and "watch" in cmd
-
-
-def take_lock(lock):
-    """Create the per-session lock with O_EXCL; replace it only if its holder is not a live watcher."""
-    for _ in range(2):
-        try:
-            fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        except FileExistsError:
-            try:
-                with open(lock) as f:
-                    other = int(f.read().strip() or 0)
-            except (OSError, ValueError):
-                other = 0
-            if other and is_watcher(other):
-                return False
-            try:
-                os.unlink(lock)
-            except OSError:
-                pass
-            continue
-        except OSError:
-            return False
-        with os.fdopen(fd, "w") as f:
-            f.write(str(os.getpid()))
-        return True
-    return False
 
 
 def watch():
@@ -220,35 +231,39 @@ def watch():
         pass
     if not private_dir_ok(INBOX):
         return 0
-    lock = os.path.join(INBOX, f".watch-{sid}.pid")
-    if not take_lock(lock):
-        return 0
-    # SIGTERM / SIGHUP (Claude Code ending the hook) must still run the finally below.
-    for sig in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, lambda *_: sys.exit(0))
+    # One watcher per session: an flock that the kernel drops when its holder dies, so there is
+    # no stale lock and no pid reuse to get wrong. The lock file itself is never removed.
     try:
-        owner, n = claude_pid(sid), 0
-        while True:
-            n += 1
-            if n % 30 == 0:
-                if os.getppid() == 1:  # orphaned: whatever started us is gone
-                    return 0
-                if owner is None:
-                    owner = claude_pid(sid)
-                elif not alive(owner):
-                    return 0
-            msgs = claim(sid)
-            if msgs:
-                sys.stderr.write(render(msgs) + "\n")
+        lock_fd = os.open(os.path.join(INBOX, f".watch-{sid}.lock"),
+                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0
+    # Claude Code ending the hook (SIGTERM/SIGHUP) only sets a flag, so a claim in progress
+    # always finishes with its messages either delivered or put back.
+    stop = []
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: stop.append(1))
+    owner, n = claude_pid(sid), 0
+    while not stop:
+        n += 1
+        if n % 30 == 0:
+            if os.getppid() == 1:  # orphaned: whatever started us is gone
+                return 0
+            if owner is None:
+                owner = claude_pid(sid)
+            elif not alive(owner):
+                return 0
+        claimed = claim(sid)
+        if claimed:
+            if stop:  # asked to stop while claiming: leave the messages queued
+                unclaim(claimed)
+                return 0
+            if emit(sys.stderr, render([m for _, _, m in claimed]) + "\n", claimed):
                 return 2  # asyncRewake: exit 2 wakes Claude with stderr
-            time.sleep(1)
-    finally:
-        try:
-            with open(lock) as f:
-                if f.read().strip() == str(os.getpid()):
-                    os.unlink(lock)
-        except OSError:
-            pass
+            return 0
+        time.sleep(1)
+    return 0
 
 
 def main():

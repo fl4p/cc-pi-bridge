@@ -237,6 +237,7 @@ def main():
                   f"\t{s['cwd']}\t{short(s['title'], 70)}")
         return 0
 
+    all_live = live
     if a.via == "channel":  # only sessions with a bridge socket can take a channel message
         live = [s for s in live if s["sock"]]
     to = a.to.strip()
@@ -269,6 +270,9 @@ def main():
             return 2
         if hits:
             break
+    if not hits and a.via == "channel" and any(m(s) for _, m in steps for s in all_live):
+        print(f"cc-msg: '{a.to}' has no cc-pi-bridge socket (channel not loaded); use --via inbox", file=sys.stderr)
+        return 2
     if not hits:
         names = ", ".join(display(s) for s in live) or "none"
         print(f"cc-msg: no target '{a.to}'; live: {names}", file=sys.stderr)
