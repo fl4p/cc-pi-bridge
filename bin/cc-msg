@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
-"""cc-msg: message a Claude Code session that loaded the cc-pi-bridge channel.
+"""cc-msg: message a local Claude Code session.
 
-  cc-msg list                                     sessions with a live bridge socket
-  cc-msg send --to <target> --from <me> TEXT       push TEXT into that Claude session
+  cc-msg list                                           live Claude sessions
+  cc-msg send --to <target> --from <me> [--wait S] TEXT queue TEXT for that session
+
+Delivery (--via):
+  inbox (default)  write the message to ~/.claude/cc-inbox/<session-id>/. The cc-inbox hook
+                   (hooks/cc-inbox, see README) hands it to Claude at the next prompt, tool
+                   call or turn end, or wakes an idle session. Needs no channels.
+                   --wait S waits up to S seconds for the hook to take it: exit 0 only if it
+                   was taken, exit 3 if it is still queued (it stays queued).
+  channel          push through the cc-pi-bridge channel socket. Needs Claude Code channels,
+                   which Anthropic enables per account; when they are off Claude never sees it.
 
 --to is resolved in this order; the first step with a match is used, and it must match exactly one session:
   1. exact pid, session name (as in ~/.claude/sessions/<pid>.json, with or without a
@@ -15,21 +24,26 @@ transcript. Title matching is never a fallback, so a session that has exited is 
 another whose title contains the same text; a failed lookup only suggests title matches.
 Several matches is an error that lists the candidates. --from should be the sender's pi-intercom
 session name: Claude replies with pi_send(to=<from>), which goes via pi-intercom.
-Exit codes: 0 handed to the session's bridge, 1 error, 2 no/ambiguous target.
-Exit 0 does NOT prove Claude saw it: Claude Code never acknowledges channel events and
-silently drops them when channels are unavailable (account gate) or the session was
-not started with the channel flag. Ask Claude to answer via pi_send to confirm.
+Exit codes: 0 queued (inbox; with --wait: taken by the hook) or handed to the bridge (channel),
+1 error, 2 no/ambiguous target, 3 --wait ran out with the message still queued.
+Channel mode cannot confirm anything: Claude Code never acknowledges channel events and silently
+drops them when channels are unavailable or the session lacks the channel flag.
 """
 import argparse
 import glob
 import json
 import os
+import re
+import secrets
 import socket
 import struct
 import sys
+import time
 
 SOCK_DIR = os.environ.get("CC_PI_BRIDGE_DIR", "/tmp/cc-pi-bridge")
 SESSIONS = os.path.expanduser("~/.claude/sessions")
+INBOX = os.environ.get("CC_INBOX_DIR") or os.path.expanduser("~/.claude/cc-inbox")
+MAX_TEXT = 64 * 1024
 PROJECTS = os.path.expanduser("~/.claude/projects")
 TAIL_BYTES = 2 * 1024 * 1024
 
@@ -110,15 +124,21 @@ def display(s):
 
 
 def sessions():
+    """Live and dead Claude sessions from Claude Code's registry; sock is set if a bridge socket exists."""
     out = []
-    for sock in sorted(glob.glob(os.path.join(SOCK_DIR, "*.sock"))):
-        pid = os.path.basename(sock)[:-5]
-        meta = {}
+    for reg in sorted(glob.glob(os.path.join(SESSIONS, "*.json"))):
+        pid = os.path.basename(reg)[:-5]
+        if not pid.isdigit():
+            continue
         try:
-            with open(os.path.join(SESSIONS, f"{pid}.json")) as f:
+            with open(reg) as f:
                 meta = json.load(f)
         except (OSError, ValueError):
-            pass
+            continue
+        if not isinstance(meta, dict):
+            continue
+        sock = os.path.join(SOCK_DIR, f"{pid}.sock")
+        sock = sock if os.path.exists(sock) else None
         alive = True
         try:
             os.kill(int(pid), 0)
@@ -126,11 +146,46 @@ def sessions():
             alive = False
         except PermissionError:
             pass
-        sid = meta.get("sessionId") or ""
-        out.append({"pid": pid, "sock": sock, "name": meta.get("name") or "", "cwd": meta.get("cwd") or "",
-                    "status": meta.get("status") or "?", "alive": alive, "sid": sid,
+        sid = meta.get("sessionId") if isinstance(meta.get("sessionId"), str) else ""
+        out.append({"pid": pid, "sock": sock, "name": str(meta.get("name") or ""), "cwd": str(meta.get("cwd") or ""),
+                    "status": str(meta.get("status") or "?"), "alive": alive, "sid": sid,
                     "title": session_title(sid) if alive else None})
     return out
+
+
+def private_dir(path):
+    """Create path as a 0700 directory if needed; None if it is usable, else the problem."""
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as e:
+        return str(e)
+    st = os.lstat(path)
+    if os.path.islink(path) or not os.path.isdir(path):
+        return "is not a real directory"
+    if st.st_uid != os.getuid():
+        return f"is owned by uid {st.st_uid}, not {os.getuid()}"
+    if st.st_mode & 0o077:
+        return f"has mode {oct(st.st_mode & 0o777)}, expected 0700"
+    return None
+
+
+def enqueue(sid, sender, text):
+    """Write one message file for the cc-inbox hook; returns its path."""
+    for d in (INBOX, os.path.join(INBOX, sid)):
+        problem = private_dir(d)
+        if problem:
+            raise OSError(f"{d} {problem}; refusing to use it")
+    name = f"{time.time_ns()}-{secrets.token_hex(4)}.json"
+    final = os.path.join(INBOX, sid, name)
+    tmp = os.path.join(INBOX, sid, f".tmp-{name}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"from": sender, "text": text,
+                   "sent_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f)
+    os.rename(tmp, final)  # the hook only picks up *.json, so it never sees a half-written file
+    return final
 
 
 def request(sock_path, payload, timeout=10):
@@ -161,26 +216,24 @@ def main():
     sp = sub.add_parser("send")
     sp.add_argument("--to", required=True)
     sp.add_argument("--from", dest="sender", required=True)
+    sp.add_argument("--via", choices=("inbox", "channel"), default="inbox")
+    sp.add_argument("--wait", type=float, default=0, metavar="SECONDS")
     sp.add_argument("text", nargs="+")
     a = ap.parse_args()
 
-    problem = dir_problem()
-    if problem:
-        print(f"cc-msg: {SOCK_DIR} {problem}; refusing to use it", file=sys.stderr)
-        return 1
-    live = [s for s in sessions() if s["alive"]]
+    sock_problem = dir_problem()  # the socket dir only matters for channel delivery
+    live = [s for s in sessions() if s["alive"] and s["sid"]]
     if a.cmd == "list":
-        answering = []
-        for s in live:  # the Claude pid being alive does not mean its bridge is: ping it
-            try:
-                if request(s["sock"], {"type": "ping"}, timeout=2).get("ok"):
-                    answering.append(s)
-            except (OSError, ValueError):
-                pass
-        if not answering:
-            print("(no Claude session with the cc-pi-bridge channel loaded)")
-        for s in answering:
-            print(f"{display(s)}\tpid={s['pid']}\tsid={s['sid'][:8] or '?'}\t{s['status']}"
+        if not live:
+            print("(no live Claude session)")
+        for s in live:
+            chan = "-"
+            if s["sock"] and not sock_problem:  # a live pid does not mean a live bridge: ping it
+                try:
+                    chan = "channel" if request(s["sock"], {"type": "ping"}, timeout=2).get("ok") else "-"
+                except (OSError, ValueError):
+                    pass
+            print(f"{display(s)}\tpid={s['pid']}\tsid={s['sid'][:8]}\t{s['status']}\t{chan}"
                   f"\t{s['cwd']}\t{short(s['title'], 70)}")
         return 0
 
@@ -223,8 +276,40 @@ def main():
                 print(f"cc-msg: titles containing it (send with --to 'title:{to}'): "
                       + "; ".join(f"{display(s)} \"{short(s['title'], 50)}\"" for s in by_title), file=sys.stderr)
         return 2
+    target = hits[0]
+    text = " ".join(a.text)
+    if len(text.encode()) > MAX_TEXT:
+        print(f"cc-msg: message is over {MAX_TEXT} bytes", file=sys.stderr)
+        return 1
+    sender = a.sender if re.fullmatch(r"[\w.:@-]{1,80}", a.sender) else "unknown"
+    if a.via == "inbox":
+        try:
+            path = enqueue(target["sid"], sender, text)
+        except OSError as e:
+            print(f"cc-msg: {e}", file=sys.stderr)
+            return 1
+        if a.wait <= 0:
+            print(f"queued for {display(target)} (taken at its next prompt, tool call or turn end, "
+                  f"or at once if it is idle and runs the cc-inbox watcher)")
+            return 0
+        deadline = time.monotonic() + a.wait
+        while time.monotonic() < deadline:
+            if not os.path.exists(path):
+                print(f"taken by {display(target)}'s cc-inbox hook")
+                return 0
+            time.sleep(0.5)
+        print(f"cc-msg: still queued for {display(target)} after {a.wait:g}s (is the cc-inbox hook "
+              f"installed? the message stays queued)", file=sys.stderr)
+        return 3
+    if sock_problem:
+        print(f"cc-msg: {SOCK_DIR} {sock_problem}; refusing to use it", file=sys.stderr)
+        return 1
+    if not target["sock"]:
+        print(f"cc-msg: {display(target)} has no cc-pi-bridge socket; use --via inbox", file=sys.stderr)
+        return 1
+    hits = [target]
     try:
-        r = request(hits[0]["sock"], {"from": a.sender, "text": " ".join(a.text)})
+        r = request(hits[0]["sock"], {"from": sender, "text": text})
     except PeerError as e:
         print(f"cc-msg: {hits[0]['sock']}: {e}", file=sys.stderr)
         return 1
