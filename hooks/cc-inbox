@@ -23,6 +23,7 @@ import os
 import re
 import signal
 import stat
+import subprocess
 import sys
 import time
 
@@ -220,7 +221,46 @@ def deliver():
     return 0
 
 
+def oneshot_parent():
+    """is this hook running under a one-shot `claude -p` / --print run?
+
+    Such a run waits for its hooks before exiting, so a watcher that waits for a message deadlocks
+    with it: the watcher waits for a message only an idle interactive session could receive, and the
+    one-shot run waits for the watcher. Interactive sessions have no -p/--print, so they keep theirs.
+    The ancestry is walked (bounded) because a `sh -c` wrapper may sit between claude and the hook.
+    """
+    pid = os.getppid()
+    wrappers = ("sh", "bash", "zsh", "dash", "ksh", "env", "timeout", "nice", "nohup")
+    for _ in range(4):
+        if pid <= 1:
+            break
+        try:
+            out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+                                 capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+        toks = out.split()
+        if not toks:
+            break
+        base = os.path.basename(toks[0])
+        # claude runs from a versioned path (~/.local/share/claude/versions/2.1.329), so the name
+        # test has to be on the whole argv[0], not its basename
+        if "claude" in toks[0] or base in wrappers:
+            if "-p" in toks or "--print" in toks:
+                return True
+        else:
+            break          # some other process: not an ancestor of ours
+        try:
+            pid = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                                     capture_output=True, text=True, timeout=5).stdout.strip())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            break
+    return False
+
+
 def watch():
+    if oneshot_parent():
+        return 0
     got = read_input()
     if not got or got[2]:
         return 0
