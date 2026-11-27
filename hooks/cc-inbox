@@ -231,24 +231,33 @@ def oneshot_parent():
     """
     pid = os.getppid()
     wrappers = ("sh", "bash", "zsh", "dash", "ksh", "env", "timeout", "nice", "nohup")
-    for _ in range(4):
+    for _ in range(6):
         if pid <= 1:
             break
         try:
             out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
-                                 capture_output=True, text=True, timeout=5).stdout
+                                 capture_output=True, text=True, errors="replace", timeout=5).stdout
         except (OSError, subprocess.SubprocessError):
             return False
         toks = out.split()
         if not toks:
             break
         base = os.path.basename(toks[0])
-        # claude runs from a versioned path (~/.local/share/claude/versions/2.1.329), so the name
-        # test has to be on the whole argv[0], not its basename
-        if "claude" in toks[0] or base in wrappers:
-            if "-p" in toks or "--print" in toks:
-                return True
-        else:
+        # claude runs from a versioned path (~/.local/share/claude/versions/2.1.329), so the name test
+        # has to be on the whole argv[0], not its basename; an npm install runs it as `node cli.js`
+        if "claude" in toks[0] or (base in ("node", "node.exe") and "claude" in out):
+            # Decide here and stop. A claude above this one is a DIFFERENT session (e.g. a `claude -p`
+            # tool call inside an interactive one) whose flags are not ours, and a wrapper's own
+            # arguments are its own business.
+            # Only the flag position is inspected: ps joins argv with spaces, so a prompt or an
+            # --allowedTools pattern containing " -p " would otherwise read as print mode and silently
+            # stop an interactive session's watcher. An npm install is `node <cli.js> -p`, so its
+            # flags sit one position further along.
+            npm = base in ("node", "node.exe")
+            i = 2 if npm else 1
+            a = toks[i] if len(toks) > i else ""
+            return a.startswith("-p") or a.startswith("--print")
+        if base not in wrappers:
             break          # some other process: not an ancestor of ours
         try:
             pid = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
